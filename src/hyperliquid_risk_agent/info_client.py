@@ -188,9 +188,14 @@ class AccountSnapshot:
 class HyperliquidInfoClient:
     """Thin wrapper around the /info endpoint. Use it as a context manager."""
 
-    def __init__(self, base_url: str = MAINNET_INFO_URL, timeout: float = 10.0) -> None:
+    def __init__(
+        self,
+        base_url: str = MAINNET_INFO_URL,
+        timeout: float = 10.0,
+        transport: httpx.BaseTransport | None = None,  # e.g. httpx.MockTransport in tests
+    ) -> None:
         self._url = base_url
-        self._http = httpx.Client(timeout=timeout)
+        self._http = httpx.Client(timeout=timeout, transport=transport)
 
     def __enter__(self) -> HyperliquidInfoClient:
         return self

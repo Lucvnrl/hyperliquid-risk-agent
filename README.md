@@ -68,3 +68,12 @@ with HyperliquidInfoClient() as client:
     for d in snap.dexes:                # per-DEX margin; d.dex == "" is the main DEX
         print(d.dex or "main", d.margin.account_value)
 ```
+
+## Development
+
+```sh
+uv sync          # includes the dev dependencies (pytest)
+uv run pytest
+```
+
+The tests use fixed sample API responses (`tests/conftest.py`) and never call the network.
