@@ -16,6 +16,10 @@ import httpx
 
 MAINNET_INFO_URL = "https://api.hyperliquid.xyz/info"
 
+# On HTTP 429 (rate limited), retry after these delays in seconds, unless the server
+# sends Retry-After. Hyperliquid limits requests by weight per IP per minute.
+RATE_LIMIT_BACKOFF_S = (1.0, 2.0, 4.0, 8.0)
+
 # userFunding returns at most this many rows per request.
 FUNDING_PAGE_LIMIT = 500
 
@@ -198,7 +202,11 @@ class HyperliquidInfoClient:
         self._http.close()
 
     def _post(self, payload: dict) -> object:
-        resp = self._http.post(self._url, json=payload)
+        for delay in (*RATE_LIMIT_BACKOFF_S, None):
+            resp = self._http.post(self._url, json=payload)
+            if resp.status_code != 429 or delay is None:
+                break
+            time.sleep(_retry_after(resp) or delay)
         resp.raise_for_status()
         return resp.json()
 
@@ -346,6 +354,13 @@ def validate_address(address: str) -> str:
     if not _ADDRESS_RE.match(address):
         raise ValueError(f"Not a valid 0x address: {address!r}")
     return address.lower()
+
+
+def _retry_after(resp: httpx.Response) -> float | None:
+    try:
+        return min(float(resp.headers["Retry-After"]), 30.0)
+    except (KeyError, ValueError):
+        return None
 
 
 def _now_ms() -> int:

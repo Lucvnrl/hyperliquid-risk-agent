@@ -44,6 +44,12 @@ Hyperliquid accounts have a margin mode, which changes what backs perp positions
 | `get_positions(address)` | Every open position on every DEX, closest to liquidation first |
 | `get_funding(address, days=7)` | Net funding paid or received per coin (negative = paid) |
 
+It also offers one prompt, `risk_report(address, days=7)`: a report that always has the same
+format: a verdict line colored by the closest liquidation distance (🔴 under 10%,
+🟠 under 25%, 🟢 otherwise), a positions table, funding over the period, and watch points.
+The server fetches the data and fills in the verdict, table and funding; the model writes only
+the watch points. In Claude Code, run it as `/mcp__hyperliquid-risk__risk_report`.
+
 Register it with Claude Code:
 
 ```sh

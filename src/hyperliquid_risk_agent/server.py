@@ -17,7 +17,8 @@ from decimal import Decimal
 import httpx
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
-from mcp.types import ToolAnnotations
+from mcp.shared.exceptions import MCPError
+from mcp.types import INTERNAL_ERROR, INVALID_PARAMS, ToolAnnotations
 from typing_extensions import TypedDict
 
 from .info_client import (
@@ -25,6 +26,7 @@ from .info_client import (
     AccountSnapshot,
     CollateralPool,
     DexAccount,
+    FundingPayment,
     HyperliquidInfoClient,
     Position,
 )
@@ -233,6 +235,174 @@ def get_funding(address: str, days: int = 7) -> FundingOut:
         raise ToolError(f"days must be between 1 and {MAX_FUNDING_DAYS}, got {days}.")
     with _client() as client:
         payments = _call(lambda: client.get_funding(address, days))
+    return _funding_out(address, days, payments)
+
+
+# --- prompts ---------------------------------------------------------------------------
+
+# Verdict thresholds on the closest position's distance to liquidation, in %.
+RED_BELOW_PCT = 10
+ORANGE_BELOW_PCT = 25
+# Keep the report readable on accounts with hundreds of positions.
+REPORT_MAX_POSITIONS = 20
+REPORT_MAX_FUNDING_COINS = 10
+
+
+@mcp.prompt(title="Hyperliquid risk report")
+def risk_report(address: str, days: int = 7) -> str:
+    """Liquidation risk report for a Hyperliquid wallet, always in the same format: a
+    colored one-line verdict, a positions table, funding over the period and watch points.
+
+    Args:
+        address: Wallet address, 0x followed by 40 hex characters.
+        days: Funding lookback window in days, from 1 to 365. Defaults to 7.
+    """
+    # Prompts report failures as MCPError: any other exception reaches the client only as
+    # "Internal server error", without the message.
+    if not 1 <= days <= MAX_FUNDING_DAYS:
+        raise MCPError(INVALID_PARAMS, f"days must be between 1 and {MAX_FUNDING_DAYS}, got {days}.")
+    # Fetch and format everything here, so the verdict and tables never depend on the model.
+    try:
+        with HyperliquidInfoClient() as client:
+            snap = client.get_snapshot(address, funding_days=days)
+    except ValueError as e:  # bad address
+        raise MCPError(INVALID_PARAMS, str(e)) from e
+    except httpx.HTTPError as e:
+        raise MCPError(INTERNAL_ERROR, f"Request to the Hyperliquid API failed: {e}") from e
+    positions = sorted(
+        (_position_out(d, p) for d in snap.dexes for p in d.positions), key=_liq_sort_key
+    )
+    funding = _funding_out(address, days, snap.funding)
+    return _REPORT_TEMPLATE.format(
+        address=address.lower(),
+        verdict=_verdict(positions),
+        positions=_positions_table(positions),
+        days=days,
+        funding=_funding_lines(funding),
+        context=_report_context(snap, positions),
+    )
+
+
+_REPORT_TEMPLATE = """\
+Write a liquidation risk report for the Hyperliquid wallet {address}.
+
+Use exactly the structure below, in this order, and nothing else: no introduction, no
+closing remarks. Copy the verdict line, the table and the funding lines as given (you may
+translate labels and headings into the language the user writes in, but keep every number,
+emoji and row unchanged). Then write the watch points yourself.
+
+--- REPORT START ---
+{verdict}
+
+### Positions
+{positions}
+
+### Funding, last {days} days
+{funding}
+
+### Watch points
+<2 to 4 short bullets, most important first. Use only the facts in the context below. Cover
+what could move the account closer to liquidation: the closest positions and the price
+that would liquidate them, isolated positions, the collateral backing cross positions, and
+costly funding. Do not recommend trades; describe risks.>
+--- REPORT END ---
+
+Context for the watch points (do not print it):
+{context}
+"""
+
+
+def _verdict(positions: list[PositionOut]) -> str:
+    closest = next((p for p in positions if p["liquidation_distance_pct"] is not None), None)
+    if closest is None:
+        what = "no open positions" if not positions else "no position can be liquidated"
+        return f"🟢 **Low risk**: {what}."
+    dist = closest["liquidation_distance_pct"]
+    if dist < RED_BELOW_PCT:
+        emoji, level = "🔴", "High risk"
+    elif dist < ORANGE_BELOW_PCT:
+        emoji, level = "🟠", "Moderate risk"
+    else:
+        emoji, level = "🟢", "Low risk"
+    return (
+        f"{emoji} **{level}**: closest to liquidation is {closest['coin']} {closest['side']}, "
+        f"{dist:.1f}% from its liquidation price ({_num(closest['liquidation_price'])})."
+    )
+
+
+def _positions_table(positions: list[PositionOut]) -> str:
+    if not positions:
+        return "No open positions."
+    rows = [
+        "| Asset | Side | Size | Leverage | To liquidation |",
+        "|---|---|---:|---|---:|",
+    ]
+    for p in positions[:REPORT_MAX_POSITIONS]:
+        dist = p["liquidation_distance_pct"]
+        rows.append(
+            f"| {p['coin']} | {p['side']} | {_num(p['size'])} "
+            f"| {p['leverage']}x {p['margin_type']} | {'-' if dist is None else f'{dist:.1f}%'} |"
+        )
+    if len(positions) > REPORT_MAX_POSITIONS:
+        rows.append(f"\n{len(positions) - REPORT_MAX_POSITIONS} more positions, all further from liquidation.")
+    return "\n".join(rows)
+
+
+def _funding_lines(f: FundingOut) -> str:
+    if not f["payment_count"]:
+        return "No funding payments."
+    net = f["net_usd"]
+    label = "paid" if net < 0 else "received" if net > 0 else "net zero"
+    lines = [f"Net: {_signed_usd(net)} ({label}, {f['payment_count']} payments)"]
+    for c in f["by_coin"][:REPORT_MAX_FUNDING_COINS]:
+        lines.append(f"- {c['coin']}: {_signed_usd(c['net_usd'])}")
+    if len(f["by_coin"]) > REPORT_MAX_FUNDING_COINS:
+        lines.append(f"- {len(f['by_coin']) - REPORT_MAX_FUNDING_COINS} more coins")
+    return "\n".join(lines)
+
+
+def _report_context(snap: AccountSnapshot, positions: list[PositionOut]) -> str:
+    facts = [f"Account mode: {snap.mode}.", *_mode_notes(snap)]
+    for c in snap.collateral:
+        ratio = c.ratio_pct
+        facts.append(
+            f"Collateral {c.token}: balance {_signed_usd(c.balance)}, isolated margin "
+            f"{_signed_usd(c.isolated_margin)}, cross maintenance {_signed_usd(c.cross_maintenance)} "
+            f"({'n/a' if ratio is None else f'{ratio:.1f}%'} of available; liquidation at 100%), "
+            f"leverage {c.leverage:.2f}x, backs DEX {', '.join(d or 'main' for d in c.dexes)}."
+        )
+    if not snap.is_unified:
+        for d in snap.dexes:
+            if d.positions:
+                m = d.margin
+                facts.append(
+                    f"DEX {_dex_name(d)}: account value {_signed_usd(m.account_value)}, "
+                    f"leverage {m.account_leverage:.2f}x, cross maintenance "
+                    f"{m.maintenance_ratio_pct:.1f}% of cross account value (liquidation at 100%)."
+                )
+    for p in positions[:5]:
+        facts.append(
+            f"{p['coin']} {p['side']} on DEX {p['dex']}: {p['leverage']}x {p['margin_type']}, "
+            f"mark {_num(p['mark_price'])}, liquidation {_num(p['liquidation_price'])}, "
+            f"unrealized PnL {_signed_usd(p['unrealized_pnl_usd'])}."
+        )
+    return "\n".join(f"- {f}" for f in facts)
+
+
+def _num(x: float | None) -> str:
+    if x is None:
+        return "-"
+    return f"{x:,.2f}" if abs(x) >= 1 else f"{x:.6g}"
+
+
+def _signed_usd(x: float | Decimal) -> str:
+    return f"{'-' if x < 0 else ''}${abs(x):,.2f}"
+
+
+# --- helpers ---------------------------------------------------------------------------
+
+
+def _funding_out(address: str, days: int, payments: list[FundingPayment]) -> FundingOut:
     net: dict[str, Decimal] = defaultdict(Decimal)
     count: dict[str, int] = defaultdict(int)
     for f in payments:
@@ -248,9 +418,6 @@ def get_funding(address: str, days: int = 7) -> FundingOut:
             for c, v in sorted(net.items(), key=lambda kv: kv[1])
         ],
     )
-
-
-# --- helpers ---------------------------------------------------------------------------
 
 
 @contextmanager
