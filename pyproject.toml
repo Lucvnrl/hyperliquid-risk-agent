@@ -1,0 +1,19 @@
+[project]
+name = "hyperliquid-risk-agent"
+version = "0.1.0"
+description = "Read-only risk monitoring agent for Hyperliquid perp positions"
+readme = "README.md"
+authors = [
+    { name = "Luc van Oerle", email = "vanoerleluc@gmail.com" }
+]
+requires-python = ">=3.10"
+dependencies = [
+    "httpx>=0.29.0",
+]
+
+[project.scripts]
+hl-summary = "hyperliquid_risk_agent.cli:main"
+
+[build-system]
+requires = ["uv_build>=0.13.15,<0.14.0"]
+build-backend = "uv_build"
