@@ -6,7 +6,6 @@ I trade perps on Hyperliquid, across the main exchange and the builder-deployed 
 
 ## Demo
 
-<!-- TODO: add a screenshot of the risk_report output in Claude Code -->
 ![risk_report output in Claude Code](docs/risk-report.png)
 
 Running `/mcp__hyperliquid-risk__risk_report 0x…` in Claude Code always returns the same structure. This example uses sample data:
