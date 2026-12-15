@@ -18,6 +18,22 @@ It prints:
 - **Positions** across all DEXes: coin (HIP-3 coins carry their DEX prefix, e.g. `xyz:TSLA`), side, size, entry and mark price, leverage, unrealized PnL, liquidation price, and the % distance to liquidation
 - **Funding**: net funding per coin over the window. Negative means paid, positive means received.
 
+## As an MCP server
+
+`uv run hl-mcp` starts an MCP server over stdio with three read-only tools:
+
+| Tool | Use it for |
+|---|---|
+| `get_account_risk(address)` | Margin per perp DEX, leverage, and the position closest to liquidation |
+| `get_positions(address)` | Every open position on every DEX, closest to liquidation first |
+| `get_funding(address, days=7)` | Net funding paid or received per coin (negative = paid) |
+
+Register it with Claude Code:
+
+```sh
+claude mcp add hyperliquid-risk -- uv --directory /path/to/hyperliquid-risk-agent run hl-mcp
+```
+
 ## As a library
 
 ```python
