@@ -4,7 +4,7 @@ version = "0.1.0"
 description = "Read-only risk monitoring agent for Hyperliquid perp positions"
 readme = "README.md"
 authors = [
-    { name = "Luc van Oerle", email = "vanoerleluc@gmail.com" }
+    { name = "Luc van Oerle", email = "369008272+Lucvnrl@users.noreply.github.com" }
 ]
 requires-python = ">=3.10"
 dependencies = [
