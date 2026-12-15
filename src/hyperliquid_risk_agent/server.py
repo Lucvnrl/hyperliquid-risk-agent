@@ -20,7 +20,14 @@ from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import ToolAnnotations
 from typing_extensions import TypedDict
 
-from .info_client import DexAccount, HyperliquidInfoClient, Position
+from .info_client import (
+    MODE_PORTFOLIO_MARGIN,
+    AccountSnapshot,
+    CollateralPool,
+    DexAccount,
+    HyperliquidInfoClient,
+    Position,
+)
 
 MAX_FUNDING_DAYS = 365
 
@@ -73,21 +80,37 @@ class PositionsOut(TypedDict):
 
 class DexMarginOut(TypedDict):
     dex: str
-    account_value_usd: float
     total_notional_usd: float
-    account_leverage: float
     margin_used_usd: float
     maintenance_margin_usd: float
-    maintenance_margin_pct_of_account_value: float
-    withdrawable_usd: float
     position_count: int
+    # Standard mode only; null in unified mode, where per-DEX balances are not meaningful.
+    account_value_usd: float | None
+    account_leverage: float | None
+    maintenance_margin_pct_of_cross_account_value: float | None
+    withdrawable_usd: float | None
+
+
+class CollateralOut(TypedDict):
+    token: str
+    balance: float
+    isolated_margin: float
+    available: float
+    cross_maintenance: float
+    maintenance_pct_of_available: float | None  # liquidation at 100; null = nothing available
+    total_notional: float
+    leverage: float
+    dexes: list[str]
 
 
 class AccountRiskOut(TypedDict):
     address: str
+    account_mode: str
+    notes: list[str]
     total_account_value_usd: float
     total_notional_usd: float
     overall_leverage: float
+    collateral: list[CollateralOut]
     dexes: list[DexMarginOut]
     dexes_without_activity: list[str]
     closest_to_liquidation: PositionOut | None
@@ -148,28 +171,43 @@ def get_account_risk(address: str) -> AccountRiskOut:
     liquidation, how much margin or withdrawable balance they have, or what their leverage
     is. To list every position, use get_positions.
 
-    Each perp DEX (the main one, plus builder DEXes such as 'xyz') has its own margin, so
-    'dexes' has one entry per DEX where the account has a balance or positions; the main
-    DEX is always included. maintenance_margin_pct_of_account_value is the cross-margin
-    maintenance requirement as a percentage of that DEX's account value: cross positions
-    are liquidated as it approaches 100%. Totals add up all DEXes.
+    How to read the margin depends on account_mode (see also 'notes'):
+    - "unifiedAccount": spot balances are the collateral, shared by every DEX margined in
+      the same token. Read 'collateral': one entry per token (e.g. USDC) with
+      maintenance_pct_of_available, which liquidates cross positions at 100. Per-DEX
+      account value and withdrawable are null because they are not meaningful.
+    - "default"/"disabled" (standard): each DEX margins separately. Read 'dexes':
+      maintenance_margin_pct_of_cross_account_value liquidates that DEX's cross positions
+      at 100. 'collateral' is empty.
+    - "portfolioMargin": spot and perps share margin with borrowing; the ratio is not
+      computed, so rely on the positions' liquidation distances.
+    'dexes' lists every DEX where the account has a balance or positions (main DEX always).
+    For every mode, closest_to_liquidation uses Hyperliquid's own liquidation prices.
 
     Args:
         address: Wallet address, 0x followed by 40 hex characters.
     """
     with _client() as client:
-        dexes = _call(lambda: client.get_all_dex_accounts(address))
-    shown = [d for d in dexes if d.is_main or not d.is_empty]
+        snap = _call(lambda: client.get_snapshot(address, funding_days=0))
+    dexes = snap.dexes
+    if snap.is_unified:
+        shown = [d for d in dexes if d.is_main or d.positions]
+        total_value = sum((c.balance for c in snap.collateral), Decimal(0))
+    else:
+        shown = [d for d in dexes if d.is_main or not d.is_empty]
+        total_value = sum((d.margin.account_value for d in dexes), Decimal(0))
     positions = [_position_out(d, p) for d in dexes for p in d.positions]
     liquidatable = [p for p in positions if p["liquidation_distance_pct"] is not None]
-    total_value = sum((d.margin.account_value for d in dexes), Decimal(0))
     total_notional = sum((d.margin.total_notional for d in dexes), Decimal(0))
     return AccountRiskOut(
         address=address.lower(),
+        account_mode=snap.mode,
+        notes=_mode_notes(snap),
         total_account_value_usd=float(total_value),
         total_notional_usd=float(total_notional),
-        overall_leverage=round(float(total_notional / total_value), 2) if total_value else 0.0,
-        dexes=[_dex_margin_out(d) for d in shown],
+        overall_leverage=round(float(total_notional / total_value), 2) if total_value > 0 else 0.0,
+        collateral=[_collateral_out(c) for c in snap.collateral],
+        dexes=[_dex_margin_out(d, unified=snap.is_unified) for d in shown],
         dexes_without_activity=[d.dex for d in dexes if d not in shown],
         closest_to_liquidation=min(liquidatable, key=_liq_sort_key, default=None),
     )
@@ -232,8 +270,37 @@ def _call(fn: Callable[[], object]):
         raise ToolError(f"Request to the Hyperliquid API failed: {e}") from e
 
 
+def _mode_notes(snap: AccountSnapshot) -> list[str]:
+    if snap.is_unified:
+        return ["Unified account: spot balances are the collateral for perp positions; "
+                "total_account_value_usd is the sum of the collateral balances in use."]
+    if snap.mode == MODE_PORTFOLIO_MARGIN:
+        return ["Portfolio margin account: margin is shared across spot and perps with "
+                "borrowing. Per-DEX figures understate the collateral and the portfolio "
+                "margin ratio is not computed; use the positions' liquidation distances."]
+    if not snap.is_standard:
+        return [f"Unrecognized account mode {snap.mode!r}: per-DEX margin may not reflect "
+                "the real collateral."]
+    return []
+
+
 def _dex_name(d: DexAccount) -> str:
     return "main" if d.is_main else d.dex
+
+
+def _collateral_out(c: CollateralPool) -> CollateralOut:
+    ratio = c.ratio_pct
+    return CollateralOut(
+        token=c.token,
+        balance=float(c.balance),
+        isolated_margin=float(c.isolated_margin),
+        available=float(c.available),
+        cross_maintenance=float(c.cross_maintenance),
+        maintenance_pct_of_available=None if ratio is None else round(float(ratio), 2),
+        total_notional=float(c.cross_notional),
+        leverage=round(float(c.leverage), 2),
+        dexes=["main" if d == "" else d for d in c.dexes],
+    )
 
 
 def _position_out(d: DexAccount, p: Position) -> PositionOut:
@@ -255,18 +322,20 @@ def _position_out(d: DexAccount, p: Position) -> PositionOut:
     )
 
 
-def _dex_margin_out(d: DexAccount) -> DexMarginOut:
+def _dex_margin_out(d: DexAccount, unified: bool) -> DexMarginOut:
     m = d.margin
     return DexMarginOut(
         dex=_dex_name(d),
-        account_value_usd=float(m.account_value),
         total_notional_usd=float(m.total_notional),
-        account_leverage=round(float(m.account_leverage), 2),
         margin_used_usd=float(m.total_margin_used),
         maintenance_margin_usd=float(m.maintenance_margin),
-        maintenance_margin_pct_of_account_value=round(float(m.maintenance_ratio_pct), 2),
-        withdrawable_usd=float(m.withdrawable),
         position_count=len(d.positions),
+        account_value_usd=None if unified else float(m.account_value),
+        account_leverage=None if unified else round(float(m.account_leverage), 2),
+        maintenance_margin_pct_of_cross_account_value=(
+            None if unified else round(float(m.maintenance_ratio_pct), 2)
+        ),
+        withdrawable_usd=None if unified else float(m.withdrawable),
     )
 
 

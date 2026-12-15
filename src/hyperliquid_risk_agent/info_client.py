@@ -63,6 +63,7 @@ class MarginSummary:
     total_margin_used: Decimal
     maintenance_margin: Decimal  # cross-margin maintenance requirement
     withdrawable: Decimal
+    cross_account_value: Decimal  # account value excluding isolated positions' margin
 
     @property
     def account_leverage(self) -> Decimal:
@@ -70,10 +71,14 @@ class MarginSummary:
 
     @property
     def maintenance_ratio_pct(self) -> Decimal:
-        """Maintenance margin / account value. Cross positions are liquidated near 100%."""
-        if not self.account_value:
+        """Cross maintenance margin / cross account value. Cross positions are liquidated at 100%.
+
+        Isolated margin is left out of the denominator: it cannot cover cross losses.
+        Only meaningful in standard mode; for unified accounts see CollateralPool.
+        """
+        if not self.cross_account_value:
             return Decimal(0)
-        return self.maintenance_margin / self.account_value * 100
+        return self.maintenance_margin / self.cross_account_value * 100
 
 
 @dataclass(frozen=True)
@@ -84,6 +89,13 @@ class FundingPayment:
     funding_rate: Decimal
     size: Decimal
 
+
+# Account abstraction modes, as returned by the userAbstraction info request.
+MODE_UNIFIED = "unifiedAccount"
+MODE_PORTFOLIO_MARGIN = "portfolioMargin"
+# "default" and "disabled" both mean standard mode: separate perp and spot balances, and
+# cross margin per DEX. "dexAbstraction" is discontinued.
+STANDARD_MODES = frozenset({"default", "disabled"})
 
 # The main Hyperliquid perp DEX has no name. The API calls it "" (or null in perpDexs).
 MAIN_DEX = ""
@@ -107,11 +119,56 @@ class DexAccount:
 
 
 @dataclass(frozen=True)
+class CollateralPool:
+    """Unified-account margin for one collateral token, shared by every DEX that uses it.
+
+    In unified mode the spot balance of a token (e.g. USDC) is the single collateral for
+    all cross positions on DEXes margined in that token, and the per-DEX perp balances are
+    not meaningful. The ratio follows Hyperliquid's documented unified account ratio.
+    """
+
+    token: str
+    balance: Decimal  # spot total, which includes perp margin and unrealized PnL
+    isolated_margin: Decimal  # held by isolated positions, unavailable to cross positions
+    cross_maintenance: Decimal  # summed over the DEXes below
+    cross_notional: Decimal  # notional of all positions on the DEXes below
+    dexes: list[str]  # DEXes margined in this token where the account has positions
+
+    @property
+    def available(self) -> Decimal:
+        return self.balance - self.isolated_margin
+
+    @property
+    def ratio_pct(self) -> Decimal | None:
+        """Cross maintenance / available collateral, in %. Liquidation happens at 100%.
+
+        None when nothing is available to back the cross positions.
+        """
+        if self.available <= 0:
+            return None
+        return self.cross_maintenance / self.available * 100
+
+    @property
+    def leverage(self) -> Decimal:
+        return self.cross_notional / self.balance if self.balance > 0 else Decimal(0)
+
+
+@dataclass(frozen=True)
 class AccountSnapshot:
     address: str
+    mode: str  # userAbstraction value, e.g. "unifiedAccount" or "default"
     dexes: list[DexAccount]  # main DEX first, then builder DEXes in perpDexs order
+    collateral: list[CollateralPool]  # unified mode only; empty otherwise
     funding: list[FundingPayment]
     funding_window_days: int
+
+    @property
+    def is_unified(self) -> bool:
+        return self.mode == MODE_UNIFIED
+
+    @property
+    def is_standard(self) -> bool:
+        return self.mode in STANDARD_MODES
 
     @property
     def positions(self) -> list[Position]:
@@ -150,6 +207,21 @@ class HyperliquidInfoClient:
     def perp_dexs(self) -> list[str]:
         """Names of all perp DEXes, main DEX ("") first."""
         return [MAIN_DEX if d is None else d["name"] for d in self._post({"type": "perpDexs"})]
+
+    def user_abstraction(self, address: str) -> str:
+        """The account's mode: "unifiedAccount", "portfolioMargin", "default", ..."""
+        return self._post({"type": "userAbstraction", "user": validate_address(address)})
+
+    def spot_clearinghouse_state(self, address: str) -> dict:
+        """Spot balances. In unified mode these are the collateral for perps too."""
+        return self._post({"type": "spotClearinghouseState", "user": validate_address(address)})
+
+    def collateral_token(self, dex: str = MAIN_DEX) -> int:
+        """Spot token index a perp DEX is margined in (0 = USDC)."""
+        return self._post({"type": "meta", "dex": dex})["collateralToken"]
+
+    def spot_token_names(self) -> dict[int, str]:
+        return {t["index"]: t["name"] for t in self._post({"type": "spotMeta"})["tokens"]}
 
     def clearinghouse_state(self, address: str, dex: str = MAIN_DEX) -> dict:
         """Perp positions and margin state of the account on one DEX."""
@@ -193,12 +265,41 @@ class HyperliquidInfoClient:
             total_margin_used=_dec(ms["totalMarginUsed"]),
             maintenance_margin=_dec(state["crossMaintenanceMarginUsed"]),
             withdrawable=_dec(state["withdrawable"]),
+            cross_account_value=_dec(state["crossMarginSummary"]["accountValue"]),
         )
         return DexAccount(dex=dex, positions=positions, margin=margin)
 
     def get_all_dex_accounts(self, address: str) -> list[DexAccount]:
         """One DexAccount per perp DEX, main DEX first. Includes DEXes where the account is empty."""
         return [self.get_dex_account(address, dex) for dex in self.perp_dexs()]
+
+    def get_collateral_pools(self, address: str, dexes: list[DexAccount]) -> list[CollateralPool]:
+        """Unified-account collateral pools, one per token used by a DEX with positions."""
+        active = [d for d in dexes if d.positions]
+        if not active:
+            return []
+        spot = self.spot_clearinghouse_state(address)
+        balances = {b["token"]: b for b in spot["balances"]}
+        by_token: dict[int, list[DexAccount]] = {}
+        for d in active:
+            by_token.setdefault(self.collateral_token(d.dex), []).append(d)
+        names = {t: balances[t]["coin"] for t in by_token if t in balances}
+        if len(names) < len(by_token):
+            names = self.spot_token_names()
+        return [
+            CollateralPool(
+                token=names.get(token, f"token {token}"),
+                balance=_dec(balances[token]["total"]) if token in balances else Decimal(0),
+                isolated_margin=sum(
+                    (p.margin_used for d in ds for p in d.positions if p.margin_type == "isolated"),
+                    Decimal(0),
+                ),
+                cross_maintenance=sum((d.margin.maintenance_margin for d in ds), Decimal(0)),
+                cross_notional=sum((p.position_value for d in ds for p in d.positions), Decimal(0)),
+                dexes=[d.dex for d in ds],
+            )
+            for token, ds in by_token.items()
+        ]
 
     def get_funding(self, address: str, days: int = 7) -> list[FundingPayment]:
         start = _now_ms() - days * 24 * 60 * 60 * 1000
@@ -214,10 +315,15 @@ class HyperliquidInfoClient:
         ]
 
     def get_snapshot(self, address: str, funding_days: int = 7) -> AccountSnapshot:
+        """Everything about the account. funding_days=0 skips the funding history."""
+        mode = self.user_abstraction(address)
+        dexes = self.get_all_dex_accounts(address)
         return AccountSnapshot(
             address=address,
-            dexes=self.get_all_dex_accounts(address),
-            funding=self.get_funding(address, funding_days),
+            mode=mode,
+            dexes=dexes,
+            collateral=self.get_collateral_pools(address, dexes) if mode == MODE_UNIFIED else [],
+            funding=self.get_funding(address, funding_days) if funding_days else [],
             funding_window_days=funding_days,
         )
 

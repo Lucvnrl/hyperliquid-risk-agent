@@ -18,6 +18,22 @@ It prints:
 - **Positions** across all DEXes: coin (HIP-3 coins carry their DEX prefix, e.g. `xyz:TSLA`), side, size, entry and mark price, leverage, unrealized PnL, liquidation price, and the % distance to liquidation
 - **Funding**: net funding per coin over the window. Negative means paid, positive means received.
 
+### Account modes
+
+Hyperliquid accounts have a margin mode, which changes what backs perp positions:
+
+- **Standard** (`default`/`disabled`): each perp DEX has its own balance and margins
+  separately. The summary shows one margin block per DEX; the maintenance % is cross
+  maintenance over cross account value, and cross positions liquidate at 100%.
+- **Unified** (`unifiedAccount`): spot balances are the collateral, shared by every DEX
+  margined in the same token (USDC for the main DEX and `xyz`, USDT0 for `cash`, ...). Per-DEX
+  perp balances are not meaningful, so the summary shows one collateral block per token,
+  with Hyperliquid's unified ratio: cross maintenance / (spot balance - isolated margin),
+  liquidation at 100%.
+- **Portfolio margin** (`portfolioMargin`): spot and perps share margin with borrowing.
+  The portfolio margin ratio is not computed yet; the summary flags it, and liquidation
+  prices still come from Hyperliquid.
+
 ## As an MCP server
 
 `uv run hl-mcp` starts an MCP server over stdio with three read-only tools:

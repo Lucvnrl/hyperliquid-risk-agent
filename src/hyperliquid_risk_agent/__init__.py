@@ -3,6 +3,7 @@
 from .info_client import (
     MAIN_DEX,
     AccountSnapshot,
+    CollateralPool,
     DexAccount,
     FundingPayment,
     HyperliquidInfoClient,
@@ -13,6 +14,7 @@ from .info_client import (
 __all__ = [
     "MAIN_DEX",
     "AccountSnapshot",
+    "CollateralPool",
     "DexAccount",
     "FundingPayment",
     "HyperliquidInfoClient",
